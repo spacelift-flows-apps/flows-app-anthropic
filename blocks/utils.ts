@@ -23,6 +23,7 @@ import {
   buildThinkingConfig,
   effortForModel,
   rejectsXhighEffort,
+  supportsForcedToolChoice,
   temperatureForModel,
   usesAdaptiveThinking,
 } from "./thinking";
@@ -47,7 +48,6 @@ interface CallState {
   toolCallIds: string[];
   pendingId: string;
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   maxTokens: number;
   mcpServers: MCPServer[];
   model: string;
@@ -99,7 +99,8 @@ export function streamMessage(params: {
   systemPrompt?: string | undefined;
   tools: Anthropic.Tool[];
   mcpServers?: MCPServer[];
-  force: boolean | string;
+  // Only the json call for the Output schema forces a call, to its one tool.
+  forceToolUse?: boolean;
   thinking?: boolean | undefined;
   thinkingBudget?: number | undefined;
   effort?: Effort | undefined;
@@ -116,7 +117,7 @@ export function streamMessage(params: {
     messages,
     tools,
     mcpServers,
-    force,
+    forceToolUse,
     thinking,
     thinkingBudget,
     effort,
@@ -125,8 +126,6 @@ export function streamMessage(params: {
     signal,
   } = params;
 
-  const shouldCallSpecificTool = tools.length > 0 && typeof force === "string";
-  const shouldCallAnyTool = tools.length > 0 && force === true;
   const hasMCPServers = mcpServers && mcpServers.length > 0;
   const hasSkills = skills.length > 0;
 
@@ -150,7 +149,7 @@ export function streamMessage(params: {
   ];
 
   const thinkingConfig = buildThinkingConfig(model, thinking, thinkingBudget);
-  const resolvedEffort = effortForModel(effort, thinkingConfig);
+  const resolvedEffort = effortForModel(model, effort, thinkingConfig);
   const resolvedTemperature = temperatureForModel(
     model,
     temperature,
@@ -160,7 +159,9 @@ export function streamMessage(params: {
   return client.beta.messages.stream(
     {
       max_tokens: maxTokens,
-      temperature: resolvedTemperature,
+      ...(resolvedTemperature !== undefined
+        ? { temperature: resolvedTemperature }
+        : {}),
       system: systemPrompt,
       model,
       messages,
@@ -182,28 +183,33 @@ export function streamMessage(params: {
         : undefined,
       tool_choice:
         tools.length > 0
-          ? shouldCallSpecificTool
+          ? forceToolUse
             ? {
-                type: "tool",
-                name: force as string,
+                type: "any",
                 // The model cannot handle parallel tool use when MCP servers are used.
                 disable_parallel_tool_use: hasMCPServers,
               }
-            : shouldCallAnyTool
-              ? {
-                  type: "any",
-                  disable_parallel_tool_use: hasMCPServers,
-                }
-              : {
-                  type: "auto",
-                  disable_parallel_tool_use: hasMCPServers,
-                }
+            : {
+                type: "auto",
+                disable_parallel_tool_use: hasMCPServers,
+              }
           : undefined,
       output_config: resolvedEffort ? { effort: resolvedEffort } : undefined,
       container: hasSkills ? { id: containerId, skills } : undefined,
       ...(allBetas.length > 0 ? { betas: allBetas } : {}),
     },
-    { signal },
+    {
+      signal,
+      // API version 2026-10-21 rejects `temperature`, so requests that send it use the older one.
+      ...(resolvedTemperature !== undefined
+        ? {
+            headers: {
+              "anthropic-version":
+                auth.kind === "bedrock" ? "bedrock-2023-05-31" : "2023-06-01",
+            },
+          }
+        : {}),
+    },
   );
 }
 
@@ -270,7 +276,6 @@ export function validateConfig(
     prompt: inputConfig.prompt as string,
     maxTokens: inputConfig.maxTokens as number,
     systemPrompt: inputConfig.systemPrompt as string | undefined,
-    force: inputConfig.force as boolean | string,
     thinking: inputConfig.thinking as boolean | undefined,
     thinkingBudget: inputConfig.thinkingBudget as number | undefined,
     effort: inputConfig.effort as Effort | undefined,
@@ -376,6 +381,7 @@ export async function generateObject(
     model: string;
     maxTokens: number;
     messages: Anthropic.Beta.Messages.BetaMessageParam[];
+    tools: Anthropic.Tool[];
     schema: Anthropic.Messages.Tool.InputSchema;
     maxRetries: number;
     pendingId: string;
@@ -396,6 +402,10 @@ export async function generateObject(
     parentEventId,
     deadlineAt,
   } = params;
+
+  if (!supportsForcedToolChoice(model)) {
+    return askForObject(finalText, params);
+  }
 
   let retryCount = 0;
   let { inputTokens, outputTokens } = params;
@@ -422,32 +432,19 @@ export async function generateObject(
       // The arguments that the model will respond with will be the object that we want to generate.
 
       // Remove thinking blocks from messages since we're disabling thinking for this call
-      const messagesWithoutThinking = messages.map((msg) => ({
-        ...msg,
-        content: Array.isArray(msg.content)
-          ? msg.content.filter((block: any) => block.type !== "thinking")
-          : msg.content,
-      }));
-
       const stream = streamMessage({
         maxTokens,
         model,
         messages: [
-          ...messagesWithoutThinking,
+          ...withoutThinking(messages),
           {
             role: "user",
             content: "Internal: Use the json tool to respond.",
           },
         ],
-        tools: [
-          {
-            name: "json",
-            description: "Respond with a JSON object.",
-            input_schema: schema,
-          },
-        ],
+        tools: [jsonTool(schema)],
         mcpServers: [],
-        force: "json",
+        forceToolUse: true,
         auth,
         signal: guard.signal,
       });
@@ -512,6 +509,188 @@ export async function generateObject(
   }
 }
 
+// Newest models reject a forced `tool_choice`, so ask for the json call instead. Retries,
+// up to Max retries, answer an invalid object with its validation errors.
+async function askForObject(
+  finalText: string,
+  params: Parameters<typeof generateObject>[1],
+): Promise<void> {
+  const {
+    auth,
+    model,
+    maxTokens,
+    messages,
+    tools,
+    schema,
+    maxRetries,
+    pendingId,
+    parentEventId,
+    deadlineAt,
+  } = params;
+
+  let { inputTokens, outputTokens } = params;
+  let lastError: Error | undefined;
+
+  // The json call drops the system prompt and adds a tool, which invalidates earlier thinking blocks.
+  const conversation: Anthropic.Beta.Messages.BetaMessageParam[] = [
+    ...withoutThinking(messages),
+    { role: "user", content: "Internal: Use the json tool to respond." },
+    {
+      role: "system",
+      // Models doubt results from tools missing from the request, hence the block's own
+      // tools stay offered and the last sentence covers MCP servers and skills.
+      content:
+        "Call the `json` tool with the object for your previous response. The call is required this turn: open your response with it, and don't call other tools. Any tool you used earlier that isn't offered now did run, and its result is real.",
+    },
+  ];
+  const validator = new Validator();
+
+  for (let attempt = 0; attempt < maxRetries; attempt++) {
+    if (attempt > 0 && deadlineAt - Date.now() < MIN_RETRY_HEADROOM_MS) {
+      break;
+    }
+
+    const guard = startStreamGuard(deadlineAt);
+
+    try {
+      await events.updatePending(pendingId, {
+        statusDescription:
+          attempt === 0
+            ? "Generating object..."
+            : `Generating object... (retry ${attempt + 1})`,
+      });
+
+      const stream = streamMessage({
+        maxTokens,
+        model,
+        messages: conversation,
+        tools: [...tools, jsonTool(schema)],
+        mcpServers: [],
+        auth,
+        signal: guard.signal,
+      });
+      guard.watch(stream);
+
+      const message = await stream.finalMessage();
+      lastError = undefined;
+
+      inputTokens += message.usage.input_tokens;
+      outputTokens += message.usage.output_tokens;
+
+      if (message.stop_reason === "refusal") {
+        await events.cancelPending(
+          pendingId,
+          "Object generation failed: the model declined to respond",
+        );
+        return;
+      }
+
+      if (message.stop_reason === "max_tokens") {
+        await events.cancelPending(
+          pendingId,
+          "Object generation failed: the object didn't fit in max tokens",
+        );
+        return;
+      }
+
+      const toolCalls = message.content
+        .filter((content) => content.type === "tool_use")
+        .map((toolCall) => ({
+          toolCall,
+          problems:
+            toolCall.name === "json"
+              ? validator
+                  .validate(toolCall.input, schema as Schema)
+                  .errors.map(
+                    (error) =>
+                      `The object doesn't match the schema: ${error.stack}`,
+                  )
+              : ["Only the json tool can be called in this step."],
+        }));
+      const valid = toolCalls.find(({ problems }) => problems.length === 0);
+
+      if (valid) {
+        return emitResult(
+          pendingId,
+          {
+            text: finalText,
+            object: valid.toolCall.input,
+            usage: {
+              inputTokens,
+              outputTokens,
+            },
+          },
+          parentEventId,
+        );
+      }
+
+      conversation.push(
+        { role: message.role, content: message.content },
+        {
+          role: "user",
+          content:
+            toolCalls.length > 0
+              ? toolCalls.map(({ toolCall, problems }) => ({
+                  type: "tool_result" as const,
+                  tool_use_id: toolCall.id,
+                  is_error: true,
+                  content: problems.join("\n"),
+                }))
+              : "Internal: You didn't call the json tool. Use the json tool to respond.",
+        },
+      );
+    } catch (error) {
+      lastError = guard.interpretError(error);
+
+      if (!isRetryableError(lastError)) {
+        break;
+      }
+    } finally {
+      guard.stop();
+    }
+  }
+
+  await events.cancelPending(
+    pendingId,
+    lastError
+      ? `Object generation failed: ${lastError.message}`
+      : "Failed to generate object",
+  );
+
+  if (lastError) {
+    throw lastError;
+  }
+}
+
+function jsonTool(schema: Anthropic.Messages.Tool.InputSchema): Anthropic.Tool {
+  return {
+    name: "json",
+    description: "Respond with a JSON object.",
+    input_schema: schema,
+  };
+}
+
+function withoutThinking(
+  messages: Anthropic.Beta.Messages.BetaMessageParam[],
+): Anthropic.Beta.Messages.BetaMessageParam[] {
+  return messages.map((previousMessage) => {
+    if (
+      previousMessage.role !== "assistant" ||
+      !Array.isArray(previousMessage.content)
+    ) {
+      return previousMessage;
+    }
+
+    return {
+      ...previousMessage,
+      content: previousMessage.content.filter(
+        (block) =>
+          block.type !== "thinking" && block.type !== "redacted_thinking",
+      ),
+    };
+  });
+}
+
 export async function emitResult(
   pendingId: string,
   result: {
@@ -543,7 +722,6 @@ export async function storeCallState(params: {
   messages: Anthropic.Beta.Messages.BetaMessageParam[];
   toolCalls: Anthropic.Beta.Messages.BetaToolUseBlock[];
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   maxTokens: number;
   mcpServers: MCPServer[];
   model: string;
@@ -663,7 +841,6 @@ export async function continueTurn(params: {
   toolCallIds: string[];
   toolDefinitions: ToolDefinition[];
   toolResults: Record<string, string>;
-  force: boolean | string;
   model: string;
   maxTokens: number;
   mcpServers: MCPServer[];
@@ -688,7 +865,6 @@ export async function continueTurn(params: {
     toolCallIds,
     toolDefinitions,
     toolResults,
-    force,
     model,
     maxTokens,
     mcpServers,
@@ -741,7 +917,6 @@ export async function continueTurn(params: {
     blockId,
     messages: nextMessages,
     toolDefinitions,
-    force,
     model,
     maxTokens,
     mcpServers,
@@ -767,7 +942,6 @@ export async function handleModelResponse(params: {
   blockId: string;
   previousMessages: Anthropic.Beta.Messages.BetaMessageParam[];
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   model: string;
   maxTokens: number;
   mcpServers: MCPServer[];
@@ -792,7 +966,6 @@ export async function handleModelResponse(params: {
     blockId,
     previousMessages,
     toolDefinitions,
-    force,
     model,
     maxTokens,
     mcpServers,
@@ -811,7 +984,8 @@ export async function handleModelResponse(params: {
     continuations = 0,
   } = params;
 
-  const { toolNames, toolBlockIds } = processToolDefinitions(toolDefinitions);
+  const { tools, toolNames, toolBlockIds } =
+    processToolDefinitions(toolDefinitions);
   if (message.stop_reason === "end_turn") {
     const textPart = message.content.findLast(
       (content) => content.type === "text",
@@ -833,6 +1007,7 @@ export async function handleModelResponse(params: {
             content: message.content,
           },
         ],
+        tools,
         schema,
         maxRetries,
         pendingId,
@@ -894,7 +1069,6 @@ export async function handleModelResponse(params: {
       toolCalls,
       pendingId,
       toolDefinitions,
-      force,
       model,
       maxTokens,
       mcpServers,
@@ -934,7 +1108,6 @@ export async function handleModelResponse(params: {
         { role: message.role, content: message.content },
       ],
       toolDefinitions,
-      force,
       model,
       maxTokens,
       mcpServers,
@@ -964,7 +1137,6 @@ export async function executeTurn(params: {
   blockId: string;
   messages: Anthropic.Beta.Messages.BetaMessageParam[];
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   model: string;
   maxTokens: number;
   mcpServers: MCPServer[];
@@ -988,7 +1160,6 @@ export async function executeTurn(params: {
     blockId,
     messages,
     toolDefinitions,
-    force,
     model,
     maxTokens,
     mcpServers,
@@ -1034,7 +1205,6 @@ export async function executeTurn(params: {
         messages,
         tools,
         mcpServers,
-        force,
         auth,
         thinking,
         thinkingBudget,
@@ -1057,7 +1227,6 @@ export async function executeTurn(params: {
         blockId,
         previousMessages: messages,
         toolDefinitions,
-        force,
         model,
         maxTokens,
         mcpServers,

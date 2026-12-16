@@ -69,7 +69,7 @@ export const generateMessage: AppBlock = {
         thinking: {
           name: "Thinking",
           description:
-            "Whether to enable Claude's extended thinking. This will make the model think more deeply and generate more detailed responses. This will also increase the cost of the request.",
+            "Whether to enable Claude's extended thinking. This will make the model think more deeply and generate more detailed responses. This will also increase the cost of the request. Opus 5.5, Fable and Mythos can't turn thinking off: without it, they think at low effort.",
           type: "boolean",
           required: false,
           default: true,
@@ -165,26 +165,10 @@ export const generateMessage: AppBlock = {
           },
           required: false,
         },
-        force: {
-          name: "Force",
-          description:
-            "Force the model to call a tool. Provide a name to call a specific tool or `true` to always call any tool.",
-          type: {
-            anyOf: [
-              {
-                type: "string",
-                description: "The name of the tool to call.",
-              },
-              { type: "boolean", description: "Always call any tool." },
-            ],
-          },
-          required: false,
-          default: false,
-        },
         temperature: {
           name: "Temperature",
           description:
-            "Amount of randomness injected into the response. Defaults to `1.0`. Ranges from `0.0` to `1.0`. Use temperature closer to `0.0` for analytical / multiple choice, and closer to `1.0` for creative and generative tasks. Note that even with temperature of `0.0`, the results will not be fully deterministic. Ignored by newer models (Opus 4.7+, Sonnet 5, Fable 5), which don't support a custom temperature, and ignored whenever thinking is enabled.",
+            "Amount of randomness injected into the response. Defaults to `1.0`. Ranges from `0.0` to `1.0`. Use temperature closer to `0.0` for analytical / multiple choice, and closer to `1.0` for creative and generative tasks. Note that even with temperature of `0.0`, the results will not be fully deterministic. Only Claude models before 4.7 accept it: it's ignored by newer models (such as Opus 4.7, Sonnet 5 and Fable 5), and whenever thinking is enabled.",
           type: "number",
           required: false,
         },
@@ -211,7 +195,7 @@ export const generateMessage: AppBlock = {
 
               return {
                 suggestedValues: skills.data.flatMap((skill) => {
-                  const label = skill.display_title ?? skill.id;
+                  const label = skill.display_name || skill.id;
 
                   if (
                     query &&
@@ -238,7 +222,6 @@ export const generateMessage: AppBlock = {
           model,
           maxTokens,
           systemPrompt,
-          force,
           thinking,
           thinkingBudget,
           effort,
@@ -264,7 +247,6 @@ export const generateMessage: AppBlock = {
             },
           ],
           toolDefinitions,
-          force,
           model,
           maxTokens,
           mcpServers,
@@ -324,7 +306,6 @@ export const generateMessage: AppBlock = {
       toolCallIds,
       pendingId,
       toolDefinitions,
-      force,
       model,
       turn,
       maxTokens,
@@ -360,7 +341,6 @@ export const generateMessage: AppBlock = {
       toolCallIds,
       toolDefinitions,
       toolResults,
-      force,
       model,
       maxTokens,
       mcpServers,
@@ -394,7 +374,6 @@ export const generateMessage: AppBlock = {
       toolCallIds,
       pendingId,
       toolDefinitions,
-      force,
       model,
       turn,
       maxTokens,
@@ -441,7 +420,6 @@ export const generateMessage: AppBlock = {
       toolCallIds,
       toolDefinitions,
       toolResults,
-      force,
       model,
       maxTokens,
       mcpServers,
