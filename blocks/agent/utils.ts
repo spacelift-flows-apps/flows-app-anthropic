@@ -19,7 +19,6 @@ import {
   buildThinkingConfig,
   effortForModel,
   rejectsXhighEffort,
-  temperatureForModel,
   usesAdaptiveThinking,
 } from "../thinking";
 
@@ -44,7 +43,6 @@ interface CallState {
   toolCallIds: string[];
   pendingId: string;
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   maxTokens: number;
   model: string;
   systemPrompt: string | undefined;
@@ -54,7 +52,6 @@ interface CallState {
   thinking: boolean | undefined;
   thinkingBudget: number | undefined;
   effort: Effort | undefined;
-  temperature: number | undefined;
   originalEventId: string;
   skills: SkillParam[];
   containerId?: string;
@@ -104,11 +101,9 @@ function streamMessage(params: {
   auth: AnthropicAuth;
   model: string;
   maxTokens: number;
-  temperature?: number | undefined;
   messages: Anthropic.Beta.Messages.BetaMessageParam[];
   systemPrompt?: string | undefined;
   tools: Anthropic.Tool[];
-  force: boolean | string;
   thinking?: boolean | undefined;
   thinkingBudget?: number | undefined;
   effort?: Effort | undefined;
@@ -120,13 +115,11 @@ function streamMessage(params: {
   const {
     auth,
     maxTokens,
-    temperature,
     systemPrompt,
     model,
     messages,
     tools,
     schema,
-    force,
     thinking,
     thinkingBudget,
     effort,
@@ -137,8 +130,6 @@ function streamMessage(params: {
 
   const client = createClient(auth);
 
-  const shouldCallSpecificTool = tools.length > 0 && typeof force === "string";
-  const shouldCallAnyTool = tools.length > 0 && force === true;
   const hasSkills = skills.length > 0;
 
   const allTools: Anthropic.Beta.Messages.BetaToolUnion[] = [
@@ -159,37 +150,16 @@ function streamMessage(params: {
   ];
 
   const thinkingConfig = buildThinkingConfig(model, thinking, thinkingBudget);
-  const resolvedEffort = effortForModel(effort, thinkingConfig);
-  const resolvedTemperature = temperatureForModel(
-    model,
-    temperature,
-    thinkingConfig,
-  );
+  const resolvedEffort = effortForModel(model, effort, thinkingConfig);
 
   return client.beta.messages.stream(
     {
       max_tokens: maxTokens,
-      temperature: resolvedTemperature,
       system: systemPrompt,
       model,
       messages,
       tools: allTools,
       thinking: thinkingConfig,
-      tool_choice:
-        allTools.length > 0
-          ? shouldCallSpecificTool
-            ? {
-                type: "tool",
-                name: force as string,
-              }
-            : shouldCallAnyTool
-              ? {
-                  type: "any",
-                }
-              : {
-                  type: "auto",
-                }
-          : undefined,
       output_config:
         schema || resolvedEffort
           ? {
@@ -269,7 +239,6 @@ export function validateConfig(
     prompt: inputConfig.prompt as string,
     maxTokens: inputConfig.maxTokens as number,
     systemPrompt: inputConfig.systemPrompt as string | undefined,
-    force: inputConfig.force as boolean | string,
     thinking: inputConfig.thinking?.enabled as boolean | undefined,
     thinkingBudget: inputConfig.thinking?.budget as number | undefined,
     effort: inputConfig.thinking?.effort as Effort | undefined,
@@ -277,7 +246,6 @@ export function validateConfig(
       | Anthropic.Messages.Tool.InputSchema
       | undefined,
     maxRetries: (inputConfig.maxRetries ?? 1) as number,
-    temperature: inputConfig.temperature as number | undefined,
     skills,
   };
 }
@@ -392,7 +360,6 @@ async function storeCallState(params: {
   messages: Anthropic.Beta.Messages.BetaMessageParam[];
   toolCalls: Anthropic.Beta.Messages.BetaToolUseBlock[];
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   maxTokens: number;
   model: string;
   systemPrompt: string | undefined;
@@ -402,7 +369,6 @@ async function storeCallState(params: {
   thinking: boolean | undefined;
   thinkingBudget: number | undefined;
   effort: Effort | undefined;
-  temperature: number | undefined;
   skills: SkillParam[];
   containerId?: string;
 }) {
@@ -514,7 +480,6 @@ export async function continueTurn(params: {
   toolCallIds: string[];
   toolDefinitions: ToolDefinition[];
   toolResults: Record<string, string>;
-  force: boolean | string;
   model: string;
   maxTokens: number;
   systemPrompt: string | undefined;
@@ -525,7 +490,6 @@ export async function continueTurn(params: {
   thinking: boolean | undefined;
   thinkingBudget: number | undefined;
   effort: Effort | undefined;
-  temperature: number | undefined;
   originalEventId: string;
   skills: SkillParam[];
   containerId?: string;
@@ -540,7 +504,6 @@ export async function continueTurn(params: {
     toolCallIds,
     toolDefinitions,
     toolResults,
-    force,
     model,
     maxTokens,
     systemPrompt,
@@ -551,7 +514,6 @@ export async function continueTurn(params: {
     thinking,
     thinkingBudget,
     effort,
-    temperature,
     originalEventId,
     skills,
     containerId,
@@ -593,7 +555,6 @@ export async function continueTurn(params: {
     eventIds,
     messages: nextMessages,
     toolDefinitions,
-    force,
     model,
     maxTokens,
     systemPrompt,
@@ -604,7 +565,6 @@ export async function continueTurn(params: {
     thinking,
     thinkingBudget,
     effort,
-    temperature,
     originalEventId,
     skills,
     containerId,
@@ -621,7 +581,6 @@ async function handleModelResponse(params: {
   blockId: string;
   previousMessages: Anthropic.Beta.Messages.BetaMessageParam[];
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   model: string;
   maxTokens: number;
   systemPrompt: string | undefined;
@@ -632,7 +591,6 @@ async function handleModelResponse(params: {
   thinking: boolean | undefined;
   thinkingBudget: number | undefined;
   effort: Effort | undefined;
-  temperature: number | undefined;
   skills: SkillParam[];
   containerId?: string;
   deadlineAt: number;
@@ -647,7 +605,6 @@ async function handleModelResponse(params: {
     blockId,
     previousMessages,
     toolDefinitions,
-    force,
     model,
     maxTokens,
     systemPrompt,
@@ -658,7 +615,6 @@ async function handleModelResponse(params: {
     thinking,
     thinkingBudget,
     effort,
-    temperature,
     skills,
     containerId,
     deadlineAt,
@@ -747,7 +703,6 @@ async function handleModelResponse(params: {
       toolCalls,
       pendingId,
       toolDefinitions,
-      force,
       model,
       maxTokens,
       systemPrompt,
@@ -757,7 +712,6 @@ async function handleModelResponse(params: {
       thinking,
       thinkingBudget,
       effort,
-      temperature,
       originalEventId,
       skills,
       containerId: message.container?.id ?? containerId,
@@ -788,7 +742,6 @@ async function handleModelResponse(params: {
         { role: message.role, content: message.content },
       ],
       toolDefinitions,
-      force,
       model,
       maxTokens,
       systemPrompt,
@@ -799,7 +752,6 @@ async function handleModelResponse(params: {
       thinking,
       thinkingBudget,
       effort,
-      temperature,
       skills,
       containerId: message.container?.id ?? containerId,
       deadlineAt,
@@ -819,7 +771,6 @@ export async function executeTurn(params: {
   eventIds: string[];
   messages: Anthropic.Beta.Messages.BetaMessageParam[];
   toolDefinitions: ToolDefinition[];
-  force: boolean | string;
   model: string;
   maxTokens: number;
   systemPrompt: string | undefined;
@@ -830,7 +781,6 @@ export async function executeTurn(params: {
   thinking: boolean | undefined;
   thinkingBudget: number | undefined;
   effort: Effort | undefined;
-  temperature: number | undefined;
   skills: SkillParam[];
   containerId?: string;
   deadlineAt: number;
@@ -844,7 +794,6 @@ export async function executeTurn(params: {
     eventIds,
     messages,
     toolDefinitions,
-    force,
     model,
     maxTokens,
     systemPrompt,
@@ -855,7 +804,6 @@ export async function executeTurn(params: {
     thinking,
     thinkingBudget,
     effort,
-    temperature,
     skills,
     containerId,
     deadlineAt,
@@ -886,12 +834,10 @@ export async function executeTurn(params: {
         model,
         messages,
         tools,
-        force,
         auth,
         thinking,
         thinkingBudget,
         effort,
-        temperature,
         schema,
         skills,
         containerId,
@@ -912,7 +858,6 @@ export async function executeTurn(params: {
         blockId,
         previousMessages: messages,
         toolDefinitions,
-        force,
         model,
         maxTokens,
         systemPrompt,
@@ -923,7 +868,6 @@ export async function executeTurn(params: {
         thinking,
         thinkingBudget,
         effort,
-        temperature,
         skills,
         containerId,
         deadlineAt,

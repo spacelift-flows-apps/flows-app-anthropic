@@ -93,7 +93,7 @@ export const agent: AppBlock = {
 
           return {
             suggestedValues: skills.data.flatMap((skill) => {
-              const label = skill.display_title ?? skill.id;
+              const label = skill.display_name || skill.id;
 
               if (
                 query &&
@@ -146,7 +146,7 @@ export const agent: AppBlock = {
         thinking: {
           name: "Thinking",
           description:
-            "Whether to enable Claude's extended thinking. This will make the model think more deeply and generate more detailed responses. This will also increase the cost of the request.",
+            "Whether to enable Claude's extended thinking. This will make the model think more deeply and generate more detailed responses. This will also increase the cost of the request. Opus 5.5, Fable and Mythos can't turn thinking off: without it, they think at low effort.",
           type: {
             type: "object",
             properties: {
@@ -184,29 +184,6 @@ export const agent: AppBlock = {
             budget: 2048,
           },
         },
-        force: {
-          name: "Force",
-          description:
-            "Force the model to call a tool. Provide a name to call a specific tool or `true` to always call any tool.",
-          type: {
-            anyOf: [
-              {
-                type: "string",
-                description: "The name of the tool to call.",
-              },
-              { type: "boolean", description: "Always call any tool." },
-            ],
-          },
-          required: false,
-          default: false,
-        },
-        temperature: {
-          name: "Temperature",
-          description:
-            "Amount of randomness injected into the response. Defaults to `1.0`. Ranges from `0.0` to `1.0`. Use temperature closer to `0.0` for analytical / multiple choice, and closer to `1.0` for creative and generative tasks. Note that even with temperature of `0.0`, the results will not be fully deterministic. Ignored by newer models (Opus 4.7+, Sonnet 5, Fable 5), which don't support a custom temperature, and ignored whenever thinking is enabled.",
-          type: "number",
-          required: false,
-        },
       },
       onEvent: async (input) => {
         const {
@@ -215,14 +192,12 @@ export const agent: AppBlock = {
           model,
           maxTokens,
           systemPrompt,
-          force,
           thinking,
           thinkingBudget,
           effort,
           auth,
           schema,
           maxRetries,
-          temperature,
           skills,
         } = validateConfig(
           input.app.config,
@@ -248,7 +223,6 @@ export const agent: AppBlock = {
             },
           ],
           toolDefinitions,
-          force,
           model,
           maxTokens,
           systemPrompt,
@@ -259,7 +233,6 @@ export const agent: AppBlock = {
           thinking,
           thinkingBudget,
           effort,
-          temperature,
           originalEventId: input.event.id,
           skills,
           deadlineAt: createInvocationDeadline(),
@@ -318,7 +291,6 @@ export const agent: AppBlock = {
         toolCallIds: state.toolCallIds,
         toolDefinitions: state.toolDefinitions,
         toolResults,
-        force: state.force,
         model: state.model,
         maxTokens: state.maxTokens,
         systemPrompt: state.systemPrompt,
@@ -328,7 +300,6 @@ export const agent: AppBlock = {
         thinking: state.thinking,
         thinkingBudget: state.thinkingBudget,
         effort: state.effort,
-        temperature: state.temperature,
         auth: resolveAuth(input.app.config),
         originalEventId: state.originalEventId,
         skills: state.skills ?? [],
@@ -385,7 +356,6 @@ export const agent: AppBlock = {
         toolCallIds: state.toolCallIds,
         toolDefinitions: state.toolDefinitions,
         toolResults,
-        force: state.force,
         model: state.model,
         maxTokens: state.maxTokens,
         systemPrompt: state.systemPrompt,
@@ -395,7 +365,6 @@ export const agent: AppBlock = {
         thinking: state.thinking,
         thinkingBudget: state.thinkingBudget,
         effort: state.effort,
-        temperature: state.temperature,
         auth: resolveAuth(input.app.config),
         originalEventId: state.originalEventId,
         skills: state.skills ?? [],

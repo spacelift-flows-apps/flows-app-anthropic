@@ -7,6 +7,13 @@ function matchesAny(model: string, ids: string[]): boolean {
   return ids.some((id) => normalized.includes(id));
 }
 
+// For 5.x IDs, which prefix newer ones (`claude-opus-5` in `claude-opus-5-5`); they
+// only get a platform prefix like `global.anthropic.`, never a suffix.
+function matchesExactly(model: string, ids: string[]): boolean {
+  const normalized = model.toLowerCase();
+  return ids.some((id) => normalized.endsWith(id));
+}
+
 // Older models that use a fixed thinking budget instead of newer "adaptive" thinking.
 // Anything not listed - including future models - is treated as adaptive, since it's
 // easier to track the shrinking set of old models than to predict new ones.
@@ -24,8 +31,30 @@ const LEGACY_THINKING_MODELS = [
   "claude-haiku-4-5",
 ];
 
-// Thinking is always on and an explicit `{ type: "disabled" }` is rejected, so omit it.
-const ALWAYS_ON_THINKING_MODELS = ["claude-fable-5", "claude-mythos-5"];
+// Adaptive models that turn thinking off with `{ type: "disabled" }`. Sonnet 5.5 uses
+// `between_tools` instead; Opus 5.5, Fable, Mythos and unknown models can't turn it off.
+const DISABLED_THINKING_FAMILIES = ["claude-opus-4", "claude-sonnet-4"];
+const DISABLED_THINKING_MODELS = [
+  "claude-opus-5",
+  "claude-sonnet-5",
+  "claude-haiku-5-5",
+];
+
+// Models that accept a forced `tool_choice` (`any` or a named tool): every Claude 3 and 4
+// model, then exact 5.x IDs. Newer ones reject it with a 400; unknown ones are treated as newer.
+const FORCED_TOOL_CHOICE_FAMILIES = [
+  "claude-3",
+  "claude-opus-4",
+  "claude-sonnet-4",
+  "claude-haiku-4",
+];
+const FORCED_TOOL_CHOICE_MODELS = [
+  "claude-opus-5",
+  "claude-sonnet-5",
+  "claude-haiku-5-5",
+  "claude-fable-5",
+  "claude-mythos-5",
+];
 
 // Models that still accept a non-default `temperature`; newer ones reject it with a 400.
 // Opus 4 / Sonnet 4 dated IDs listed explicitly.
@@ -51,6 +80,13 @@ export function supportsTemperature(model: string): boolean {
   return matchesAny(model, TEMPERATURE_MODELS);
 }
 
+export function supportsForcedToolChoice(model: string): boolean {
+  return (
+    matchesAny(model, FORCED_TOOL_CHOICE_FAMILIES) ||
+    matchesExactly(model, FORCED_TOOL_CHOICE_MODELS)
+  );
+}
+
 // Adaptive models that predate the `xhigh` effort level (it arrived with Opus 4.7 /
 // Sonnet 5). They accept `effort` - including `max` - but reject `xhigh` with a 400.
 const NO_XHIGH_EFFORT_MODELS = ["claude-opus-4-6", "claude-sonnet-4-6"];
@@ -70,11 +106,15 @@ export function buildThinkingConfig(
     if (thinking) {
       return { type: "adaptive" };
     }
-    // Always-on models reject "disabled" (omit); other adaptive models need an
-    // explicit disable, else they'd think by default.
-    return matchesAny(model, ALWAYS_ON_THINKING_MODELS)
-      ? undefined
-      : { type: "disabled" };
+    if (matchesAny(model, ["claude-sonnet-5-5"])) {
+      return { type: "between_tools" };
+    }
+    // Adaptive models think by default, so they need an explicit disable; the ones
+    // that reject it get no `thinking` field and low effort instead.
+    return matchesAny(model, DISABLED_THINKING_FAMILIES) ||
+      matchesExactly(model, DISABLED_THINKING_MODELS)
+      ? { type: "disabled" }
+      : undefined;
   }
 
   return thinking && thinkingBudget
@@ -82,13 +122,20 @@ export function buildThinkingConfig(
     : undefined;
 }
 
-// Effort only applies with adaptive thinking actually on; drop it otherwise (legacy
-// models and disabled thinking reject it).
+// Effort sets adaptive thinking's depth. With thinking off, models that can't turn it off get
+// `low`; the rest keep their default (`disabled` rejects `xhigh`/`max`, Haiku 4.5 any effort).
 export function effortForModel(
+  model: string,
   effort: Effort | undefined,
   thinkingConfig: Anthropic.Beta.Messages.BetaThinkingConfigParam | undefined,
 ): Effort | undefined {
-  return thinkingConfig?.type === "adaptive" ? effort : undefined;
+  if (thinkingConfig?.type === "adaptive") {
+    return effort;
+  }
+
+  return thinkingConfig === undefined && usesAdaptiveThinking(model)
+    ? "low"
+    : undefined;
 }
 
 // Temperature is rejected while thinking is on (enabled or adaptive), and newest
